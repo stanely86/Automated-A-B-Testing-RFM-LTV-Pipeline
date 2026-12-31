@@ -1,0 +1,430 @@
+{
+    "name":  "Automated A/B Testing \u0026 RFM/LTV Pipeline",
+    "nodes":  [
+                  {
+                      "parameters":  {
+
+                                     },
+                      "type":  "n8n-nodes-base.manualTrigger",
+                      "typeVersion":  1,
+                      "position":  [
+                                       0,
+                                       0
+                                   ],
+                      "id":  "a5ae8c41-ea72-4399-8174-51d98bdcbcfa",
+                      "name":  "When clicking ‘Execute workflow’"
+                  },
+                  {
+                      "parameters":  {
+                                         "operation":  "executeQuery",
+                                         "query":  "SELECT\n  a.variant,\n  COUNT(DISTINCT a.user_id) AS total_users,\n  COUNT(DISTINCT t.user_id) AS converted_users,\n  COALESCE(SUM(t.amount), 0) AS total_revenue\nFROM ab_assignments a\nLEFT JOIN transactions t ON a.user_id = t.user_id\nWHERE a.experiment_name = \u0027checkout_flow_v2\u0027\nGROUP BY a.variant;",
+                                         "options":  {
+
+                                                     }
+                                     },
+                      "type":  "n8n-nodes-base.postgres",
+                      "typeVersion":  2.9,
+                      "position":  [
+                                       224,
+                                       0
+                                   ],
+                      "id":  "1b3347a6-87ba-4c73-8f30-a022c7fb0e37",
+                      "name":  "Query_AB_Metrics"
+                  },
+                  {
+                      "parameters":  {
+                                         "operation":  "executeQuery",
+                                         "query":  "SELECT\n  u.user_id,\n  TO_CHAR(DATE_TRUNC(\u0027month\u0027, u.signup_date), \u0027YYYY-MM\u0027) AS cohort_month,\n  u.acquisition_channel,\n  EXTRACT(DAY FROM (NOW() - MAX(t.created_at)))::int AS recency_days,\n  COUNT(t.tx_id) AS frequency,\n  ROUND(SUM(t.amount)::numeric, 2) AS monetary\nFROM users u\nJOIN transactions t ON u.user_id = t.user_id\nGROUP BY u.user_id, cohort_month, u.acquisition_channel;",
+                                         "options":  {
+
+                                                     }
+                                     },
+                      "type":  "n8n-nodes-base.postgres",
+                      "typeVersion":  2.9,
+                      "position":  [
+                                       448,
+                                       0
+                                   ],
+                      "id":  "133adf71-c60d-498a-9797-1cc19c98532c",
+                      "name":  "Query_RFM_Data"
+                  },
+                  {
+                      "parameters":  {
+                                         "jsCode":  "// 1. Read outputs from both SQL nodes\nconst abRows = $(\u0027Query_AB_Metrics\u0027).all().map(item =\u003e item.json);\nconst rfmRows = $(\u0027Query_RFM_Data\u0027).all().map(item =\u003e item.json);\n\n// Helper: complementary error function (erfc) approximation for Z-test p-value\nfunction erfc(x) {\n  const z = Math.abs(x);\n  const t = 1.0 / (1.0 + 0.5 * z);\n  const ans = t * Math.exp(\n    -z * z - 1.26551223 +\n    t * (1.00002368 +\n    t * (0.37409196 +\n    t * (0.09678418 +\n    t * (-0.18628806 +\n    t * (0.27886807 +\n    t * (-1.13520398 +\n    t * (1.48851587 +\n    t * (-0.82215223 +\n    t * 0.17087277))))))))\n  );\n  return x \u003e= 0 ? ans : 2.0 - ans;\n}\n\n// 2. Two-Proportion Z-Test for A/B Experiment\nconst variants = {};\nfor (const row of abRows) {\n  variants[row.variant] = row;\n}\nconst ctrl = variants[\u0027control\u0027];\nconst treat = variants[\u0027treatment\u0027];\n\nconst n1 = Number(ctrl.total_users);\nconst x1 = Number(ctrl.converted_users);\nconst n2 = Number(treat.total_users);\nconst x2 = Number(treat.converted_users);\n\nconst p1 = n1 ? x1 / n1 : 0.0;\nconst p2 = n2 ? x2 / n2 : 0.0;\nconst diff = p2 - p1;\n\n// Pooled standard error for p-value\nconst pPool = (x1 + x2) / (n1 + n2);\nconst sePool = Math.sqrt(pPool * (1 - pPool) * (1 / n1 + 1 / n2));\nconst zScore = sePool \u003e 0 ? diff / sePool : 0.0;\nconst pValue = erfc(Math.abs(zScore) / Math.sqrt(2));\n\n// Unpooled standard error for 95% Confidence Interval\nconst seDiff = Math.sqrt((p1 * (1 - p1) / n1) + (p2 * (1 - p2) / n2));\nconst ciLow = diff - 1.96 * seDiff;\nconst ciHigh = diff + 1.96 * seDiff;\nconst isSignificant = pValue \u003c 0.05;\n\n// 3. RFM Scoring \u0026 Predictive 12-Month LTV Proxy\nconst scoredUsers = [];\nconst cohortTotals = {};\n\nfor (const u of rfmRows) {\n  const recency = parseInt(u.recency_days, 10);\n  const freq = parseInt(u.frequency, 10);\n  const mon = parseFloat(u.monetary);\n  const cohort = u.cohort_month;\n\n  const rScore = recency \u003c= 14 ? 5 : (recency \u003c= 30 ? 4 : (recency \u003c= 45 ? 3 : (recency \u003c= 60 ? 2 : 1)));\n  const fScore = Math.min(5, freq * 2);\n  const mScore = mon \u003e= 300 ? 5 : (mon \u003e= 200 ? 4 : (mon \u003e= 120 ? 3 : (mon \u003e= 60 ? 2 : 1)));\n  const rfmTotal = rScore + fScore + mScore;\n\n  // Annualized LTV estimate: Avg Order Value * Quarterly Frequency * 4 * Retention Factor\n  const aov = freq ? mon / freq : 0.0;\n  const retentionFactor = rScore \u003e= 4 ? 0.65 : 0.35;\n  const predictedLtv12m = Number((aov * (freq * 4) * retentionFactor).toFixed(2));\n\n  const leadTier = rfmTotal \u003e= 12 ? \"VIP\" : (rfmTotal \u003e= 9 ? \"High-Intent\" : \"Standard\");\n  scoredUsers.push({\n    user_id: u.user_id,\n    cohort_month: cohort,\n    channel: u.acquisition_channel,\n    rfm_score: rfmTotal,\n    lead_tier: leadTier,\n    predicted_ltv_12m: predictedLtv12m\n  });\n\n  if (!cohortTotals[cohort]) cohortTotals[cohort] = [];\n  cohortTotals[cohort].push(predictedLtv12m);\n}\n\nconst cohortSummary = {};\nfor (const c of Object.keys(cohortTotals).sort()) {\n  const vals = cohortTotals[c];\n  const avg = vals.reduce((a, b) =\u003e a + b, 0) / vals.length;\n  cohortSummary[c] = {\n    buyers: vals.length,\n    avg_predicted_ltv: Number(avg.toFixed(2))\n  };\n}\n\nconst topLeads = scoredUsers\n  .sort((a, b) =\u003e b.predicted_ltv_12m - a.predicted_ltv_12m)\n  .slice(0, 5);\n\n// 4. Anomaly Detection Rule\n// Flag if treatment underperforms control significantly OR overall conversion drops below 8%\nconst anomalyDetected = (isSignificant \u0026\u0026 diff \u003c 0) || (p2 \u003c 0.08);\n\nreturn [{\n  json: {\n    experiment: \"checkout_flow_v2\",\n    control_cr: Number((p1 * 100).toFixed(2)),\n    treatment_cr: Number((p2 * 100).toFixed(2)),\n    absolute_lift_pct: Number((diff * 100).toFixed(2)),\n    ci_95_pct: [\n      Number((ciLow * 100).toFixed(2)),\n      Number((ciHigh * 100).toFixed(2))\n    ],\n    z_score: Number(zScore.toFixed(3)),\n    p_value: Number(pValue.toFixed(4)),\n    is_significant: isSignificant,\n    anomaly_detected: anomalyDetected,\n    cohort_summary: cohortSummary,\n    top_5_vip_leads: topLeads\n  }\n}];"
+                                     },
+                      "type":  "n8n-nodes-base.code",
+                      "typeVersion":  2,
+                      "position":  [
+                                       832,
+                                       0
+                                   ],
+                      "id":  "6e98f4e3-dd79-4ac4-8e27-4f374e11a450",
+                      "name":  "Calculate A/B statistics and RFM/LTV scores"
+                  },
+                  {
+                      "parameters":  {
+                                         "modelId":  {
+                                                         "__rl":  true,
+                                                         "value":  "models/gemini-3.5-flash-lite",
+                                                         "mode":  "list",
+                                                         "cachedResultName":  "Gemini 3.5 Flash Lite"
+                                                     },
+                                         "messages":  {
+                                                          "values":  [
+                                                                         {
+                                                                             "content":  "=You are a Senior Growth Data Analyst. Write a concise weekly executive report based on this JSON data.\nInclude three sections:\n1. Experiment Readout (state conversion rates, absolute lift, 95% CI, p-value, and ship/hold recommendation).\n2. Cohort LTV Performance (highlight the strongest cohort and average predicted 12-month LTV).\n3. Top VIP Leads \u0026 Recommended Action (summarize the top 5 leads by channel and suggest one CRM follow-up).\nDo not invent numbers not present in the JSON.\n\n{{ JSON.stringify($json) }}"
+                                                                         }
+                                                                     ]
+                                                      },
+                                         "builtInTools":  {
+
+                                                          },
+                                         "options":  {
+
+                                                     }
+                                     },
+                      "type":  "@n8n/n8n-nodes-langchain.googleGemini",
+                      "typeVersion":  1.2,
+                      "position":  [
+                                       1088,
+                                       -208
+                                   ],
+                      "id":  "292b7925-7656-4125-a710-cc2883c1b87b",
+                      "name":  "LLM executive summarization"
+                  },
+                  {
+                      "parameters":  {
+                                         "select":  "channel",
+                                         "channelId":  {
+                                                           "__rl":  true,
+                                                           "value":  "REPLACE_WITH_SLACK_CHANNEL_URL",
+                                                           "mode":  "url"
+                                                       },
+                                         "text":  "={{ $json.experiment }}, {{ $json.absolute_lift_pct }}%, p = {{ $json.p_value }}",
+                                         "otherOptions":  {
+
+                                                          }
+                                     },
+                      "type":  "n8n-nodes-base.slack",
+                      "typeVersion":  2.7,
+                      "position":  [
+                                       1424,
+                                       -16
+                                   ],
+                      "id":  "5a9a4a7b-c526-4e92-8838-d87bfd85ae2c",
+                      "name":  "Anomaly Alert"
+                  },
+                  {
+                      "parameters":  {
+                                         "jsCode":  "const items = $input.all();\n\nreturn items.map(item =\u003e {\n  // Adjust field path if Simplify Output is off (e.g., item.json.content.parts[0].text)\n  const raw = item.json.text || item.json.content?.parts?.[0]?.text || \u0027\u0027;\n\n  const cleaned = raw\n    // Convert markdown headings (e.g., ## Heading) to plain uppercase text\n    .replace(/^#{1,6}\\s+(.*)$/gm, (_, title) =\u003e title.toUpperCase())\n    // Remove bold/italic markers (***, **, *, __)\n    .replace(/\\*\\*\\*(.*?)\\*\\*\\*/g, \u0027$1\u0027)\n    .replace(/\\*\\*(.*?)\\*\\*/g, \u0027$1\u0027)\n    .replace(/\\*(.*?)\\*/g, \u0027$1\u0027)\n    .replace(/__(.*?)__/g, \u0027$1\u0027)\n    // Remove inline backticks and code fences\n    .replace(/```[\\s\\S]*?```/g, match =\u003e match.replace(/```/g, \u0027\u0027))\n    .replace(/`([^`]+)`/g, \u0027$1\u0027)\n    // Normalize bullet symbols (* or +) to clean dashes (-)\n    .replace(/^\\s*[\\*\\+]\\s+/gm, \u0027- \u0027)\n    // Remove horizontal rule lines (--- or ***)\n    .replace(/^[-*_]{3,}$/gm, \u0027\u0027)\n    // Collapse 3+ blank lines down to 2\n    .replace(/\\n{3,}/g, \u0027\\n\\n\u0027)\n    .trim();\n\n  return {\n    json: {\n      clean_report: cleaned\n    }\n  };\n});"
+                                     },
+                      "type":  "n8n-nodes-base.code",
+                      "typeVersion":  2,
+                      "position":  [
+                                       1424,
+                                       -208
+                                   ],
+                      "id":  "208c21be-f0e6-4990-a9ca-422918921a91",
+                      "name":  "Strip Markdown for Docs"
+                  },
+                  {
+                      "parameters":  {
+                                         "jsCode":  "const rfmRows = $input.all().map(item =\u003e item.json);\nconst seen = new Set();\nconst results = [];\n\nfor (const u of rfmRows) {\n  if (seen.has(u.user_id)) continue;\n  seen.add(u.user_id);\n\n  const recency = parseInt(u.recency_days, 10);\n  const freq = parseInt(u.frequency, 10);\n  const mon = parseFloat(u.monetary);\n\n  const rScore = recency \u003c= 14 ? 5 : (recency \u003c= 30 ? 4 : (recency \u003c= 45 ? 3 : (recency \u003c= 60 ? 2 : 1)));\n  const fScore = Math.min(5, freq * 2);\n  const mScore = mon \u003e= 300 ? 5 : (mon \u003e= 200 ? 4 : (mon \u003e= 120 ? 3 : (mon \u003e= 60 ? 2 : 1)));\n  const rfmTotal = rScore + fScore + mScore;\n\n  const aov = freq ? mon / freq : 0.0;\n  const retentionFactor = rScore \u003e= 4 ? 0.65 : 0.35;\n  const predictedLtv12m = Number((aov * (freq * 4) * retentionFactor).toFixed(2));\n  const leadTier = rfmTotal \u003e= 12 ? \"VIP\" : (rfmTotal \u003e= 9 ? \"High-Intent\" : \"Standard\");\n\n  results.push({\n    json: {\n      user_id: u.user_id,\n      cohort_month: u.cohort_month,\n      acquisition_channel: u.acquisition_channel,\n      recency_days: recency,\n      frequency: freq,\n      monetary: mon,\n      rfm_score: rfmTotal,\n      lead_tier: leadTier,\n      predicted_ltv_12m: predictedLtv12m\n    }\n  });\n}\n\nreturn results;"
+                                     },
+                      "type":  "n8n-nodes-base.code",
+                      "typeVersion":  2,
+                      "position":  [
+                                       832,
+                                       224
+                                   ],
+                      "id":  "e8df691a-4d91-4591-a67f-fcb1f6b2f9f4",
+                      "name":  "Compute RFM \u0026 LTV Scores"
+                  },
+                  {
+                      "parameters":  {
+                                         "operation":  "appendOrUpdate",
+                                         "documentId":  {
+                                                            "__rl":  true,
+                                                            "value":  "REPLACE_WITH_GOOGLE_SHEET_ID",
+                                                            "mode":  "list",
+                                                            "cachedResultName":  "REPLACE_WITH_SHEET_NAME",
+                                                            "cachedResultUrl":  "REPLACE_WITH_GOOGLE_SHEET_URL"
+                                                        },
+                                         "sheetName":  {
+                                                           "__rl":  true,
+                                                           "value":  "REPLACE_WITH_SHEET_GID",
+                                                           "mode":  "list",
+                                                           "cachedResultName":  "REPLACE_WITH_SHEET_NAME",
+                                                           "cachedResultUrl":  "REPLACE_WITH_GOOGLE_SHEET_URL"
+                                                       },
+                                         "columns":  {
+                                                         "mappingMode":  "autoMapInputData",
+                                                         "value":  {
+
+                                                                   },
+                                                         "matchingColumns":  [
+                                                                                 "user_id"
+                                                                             ],
+                                                         "schema":  [
+                                                                        {
+                                                                            "id":  "user_id",
+                                                                            "displayName":  "user_id",
+                                                                            "required":  false,
+                                                                            "defaultMatch":  false,
+                                                                            "display":  true,
+                                                                            "type":  "string",
+                                                                            "canBeUsedToMatch":  true,
+                                                                            "removed":  false
+                                                                        },
+                                                                        {
+                                                                            "id":  "cohort_month",
+                                                                            "displayName":  "cohort_month",
+                                                                            "required":  false,
+                                                                            "defaultMatch":  false,
+                                                                            "display":  true,
+                                                                            "type":  "string",
+                                                                            "canBeUsedToMatch":  true,
+                                                                            "removed":  false
+                                                                        },
+                                                                        {
+                                                                            "id":  "acquisition_channel",
+                                                                            "displayName":  "acquisition_channel",
+                                                                            "required":  false,
+                                                                            "defaultMatch":  false,
+                                                                            "display":  true,
+                                                                            "type":  "string",
+                                                                            "canBeUsedToMatch":  true,
+                                                                            "removed":  false
+                                                                        },
+                                                                        {
+                                                                            "id":  "recency_days",
+                                                                            "displayName":  "recency_days",
+                                                                            "required":  false,
+                                                                            "defaultMatch":  false,
+                                                                            "display":  true,
+                                                                            "type":  "string",
+                                                                            "canBeUsedToMatch":  true,
+                                                                            "removed":  false
+                                                                        },
+                                                                        {
+                                                                            "id":  "frequency",
+                                                                            "displayName":  "frequency",
+                                                                            "required":  false,
+                                                                            "defaultMatch":  false,
+                                                                            "display":  true,
+                                                                            "type":  "string",
+                                                                            "canBeUsedToMatch":  true,
+                                                                            "removed":  false
+                                                                        },
+                                                                        {
+                                                                            "id":  "monetary",
+                                                                            "displayName":  "monetary",
+                                                                            "required":  false,
+                                                                            "defaultMatch":  false,
+                                                                            "display":  true,
+                                                                            "type":  "string",
+                                                                            "canBeUsedToMatch":  true,
+                                                                            "removed":  false
+                                                                        }
+                                                                    ],
+                                                         "attemptToConvertTypes":  false,
+                                                         "convertFieldsToString":  false
+                                                     },
+                                         "options":  {
+
+                                                     }
+                                     },
+                      "type":  "n8n-nodes-base.googleSheets",
+                      "typeVersion":  4.7,
+                      "position":  [
+                                       1072,
+                                       224
+                                   ],
+                      "id":  "d1a49abd-0b59-425c-b6ab-7fc0b3e5e32c",
+                      "name":  "Sync RFM Data to Google Sheets"
+                  },
+                  {
+                      "parameters":  {
+                                         "operation":  "update",
+                                         "documentURL":  "REPLACE_WITH_GOOGLE_DOC_URL",
+                                         "actionsUi":  {
+                                                           "actionFields":  [
+                                                                                {
+                                                                                    "action":  "insert",
+                                                                                    "text":  "=Weekly Report - {{ $now.format(\u0027yyyy-MM-dd\u0027) }}\n\n{{ $json.clean_report }}"
+                                                                                }
+                                                                            ]
+                                                       }
+                                     },
+                      "type":  "n8n-nodes-base.googleDocs",
+                      "typeVersion":  2,
+                      "position":  [
+                                       1664,
+                                       -208
+                                   ],
+                      "id":  "9e5c04f0-b185-494b-89e4-658755a82357",
+                      "name":  "Append Weekly Report to Docs"
+                  },
+                  {
+                      "parameters":  {
+                                         "conditions":  {
+                                                            "options":  {
+                                                                            "caseSensitive":  true,
+                                                                            "leftValue":  "",
+                                                                            "typeValidation":  "loose",
+                                                                            "version":  4
+                                                                        },
+                                                            "conditions":  [
+                                                                               {
+                                                                                   "id":  "2dcf1bf9-883f-4fa5-afb6-1b3bf1af8578",
+                                                                                   "leftValue":  "={{ $json.anomaly_detected }}",
+                                                                                   "rightValue":  "true",
+                                                                                   "operator":  {
+                                                                                                    "type":  "boolean",
+                                                                                                    "operation":  "true",
+                                                                                                    "singleValue":  true
+                                                                                                }
+                                                                               }
+                                                                           ],
+                                                            "combinator":  "and"
+                                                        },
+                                         "looseTypeValidation":  true,
+                                         "options":  {
+
+                                                     }
+                                     },
+                      "type":  "n8n-nodes-base.if",
+                      "typeVersion":  2.4,
+                      "position":  [
+                                       1056,
+                                       0
+                                   ],
+                      "id":  "dbda49ad-d580-4a21-8960-b9204c17fcc3",
+                      "name":  "Anomaly Detected?"
+                  }
+              ],
+    "pinData":  {
+
+                },
+    "connections":  {
+                        "When clicking ‘Execute workflow’":  {
+                                                                 "main":  [
+                                                                              [
+                                                                                  {
+                                                                                      "node":  "Query_AB_Metrics",
+                                                                                      "type":  "main",
+                                                                                      "index":  0
+                                                                                  }
+                                                                              ]
+                                                                          ]
+                                                             },
+                        "Query_AB_Metrics":  {
+                                                 "main":  [
+                                                              [
+                                                                  {
+                                                                      "node":  "Query_RFM_Data",
+                                                                      "type":  "main",
+                                                                      "index":  0
+                                                                  }
+                                                              ]
+                                                          ]
+                                             },
+                        "Query_RFM_Data":  {
+                                               "main":  [
+                                                            [
+                                                                {
+                                                                    "node":  "Calculate A/B statistics and RFM/LTV scores",
+                                                                    "type":  "main",
+                                                                    "index":  0
+                                                                },
+                                                                {
+                                                                    "node":  "Compute RFM \u0026 LTV Scores",
+                                                                    "type":  "main",
+                                                                    "index":  0
+                                                                }
+                                                            ]
+                                                        ]
+                                           },
+                        "Calculate A/B statistics and RFM/LTV scores":  {
+                                                                            "main":  [
+                                                                                         [
+                                                                                             {
+                                                                                                 "node":  "Anomaly Detected?",
+                                                                                                 "type":  "main",
+                                                                                                 "index":  0
+                                                                                             },
+                                                                                             {
+                                                                                                 "node":  "LLM executive summarization",
+                                                                                                 "type":  "main",
+                                                                                                 "index":  0
+                                                                                             }
+                                                                                         ]
+                                                                                     ]
+                                                                        },
+                        "LLM executive summarization":  {
+                                                            "main":  [
+                                                                         [
+                                                                             {
+                                                                                 "node":  "Strip Markdown for Docs",
+                                                                                 "type":  "main",
+                                                                                 "index":  0
+                                                                             }
+                                                                         ]
+                                                                     ]
+                                                        },
+                        "Strip Markdown for Docs":  {
+                                                        "main":  [
+                                                                     [
+                                                                         {
+                                                                             "node":  "Append Weekly Report to Docs",
+                                                                             "type":  "main",
+                                                                             "index":  0
+                                                                         }
+                                                                     ]
+                                                                 ]
+                                                    },
+                        "Compute RFM \u0026 LTV Scores":  {
+                                                              "main":  [
+                                                                           [
+                                                                               {
+                                                                                   "node":  "Sync RFM Data to Google Sheets",
+                                                                                   "type":  "main",
+                                                                                   "index":  0
+                                                                               }
+                                                                           ]
+                                                                       ]
+                                                          },
+                        "Sync RFM Data to Google Sheets":  {
+                                                               "main":  [
+                                                                            [
+
+                                                                            ]
+                                                                        ]
+                                                           },
+                        "Anomaly Detected?":  {
+                                                  "main":  [
+                                                               [
+                                                                   {
+                                                                       "node":  "Anomaly Alert",
+                                                                       "type":  "main",
+                                                                       "index":  0
+                                                                   }
+                                                               ],
+                                                               [
+
+                                                               ]
+                                                           ]
+                                              }
+                    },
+    "active":  false,
+    "settings":  {
+                     "executionOrder":  "v1",
+                     "binaryMode":  "separate"
+                 },
+    "nodeGroups":  [
+
+                   ],
+    "tags":  [
+
+             ]
+}
