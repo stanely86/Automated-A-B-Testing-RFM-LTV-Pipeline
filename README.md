@@ -21,7 +21,7 @@ An end-to-end automated analytics pipeline built with **Docker**, **PostgreSQL**
 
 ![Cohort LTV & RFM Lead Dashboard](Dashboard%20Preview.png)
 
-*Full interactive report export available in [`Cohort_LTV_&_RFM_Lead_Dashboard.pdf`](Cohort_LTV_&_RFM_Lead_Dashboard.pdf).*
+*View the **[Live Interactive Looker Studio Dashboard](https://datastudio.google.com/reporting/02a3a8fe-0388-4ac7-9712-b8763c86ed4e)** or download the offline snapshot: [`Cohort_LTV_&_RFM_Lead_Dashboard.pdf`](Cohort_LTV_&_RFM_Lead_Dashboard.pdf).*
 
 ### Key Dashboard Highlights
 * **Total Buyers:** `149` unique buyers
